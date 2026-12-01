@@ -14,11 +14,27 @@ from pyEDITH import detectors, parse_input, telescopes
 
 logger = logging.getLogger("pyEDITH")
 
+EAC_LEGACY = {"EAC1", "EAC2", "EAC3"}
+EAC_PROPRIETARY = {"EAC4", "EAC5", "EAC6"}
+SUPPORTED_EACS = EAC_LEGACY | EAC_PROPRIETARY
+
+
+class EACDataAccessError(Exception):
+    """Raised when proprietary EAC engineering data is inaccessible."""
+
+    pass
+
+
 # Effective QE due to degradation, cosmic ray effects, and readout
 # inefficiencies. Not yet tracked by eacy or hwome engineering data;
 # this is a placeholder until real per-channel values are available.
 # TODO: replace with real values once available from eacy/hwome.
 DEFAULT_DQE = 0.75
+
+# A flat, placeholder optics throughput used when no explicit T_optical is given
+# and no EAC engineering configuration is present (i.e. ToyModel / default
+# observatories).
+DEFAULT_OPTICS_THROUGHPUT = 0.532  # From Stark et al. ETC validation
 
 
 class Observatory(ABC):  # abstract class
@@ -307,35 +323,62 @@ class Observatory(ABC):  # abstract class
             )
 
     @staticmethod
-    def _load_eac_configuration(eac_keyword):
+    def _load_eac_configuration(eac_keyword: str) -> dict:
         """
-        Load EAC configuration from hwome (EAC4-6) or eacy (EAC1-3).
-
-        This is the single source of truth for EAC configuration loading.
-        It attempts to use hwome for EAC4-6, falls back to eacy if needed,
-        and uses eacy directly for EAC1-3. Returns a unified configuration
-        format regardless of source.
+        Load EAC configuration from eacy, YAML summary, or live hwome model.
 
         Parameters
         ----------
         eac_keyword : str
-            EAC configuration name (e.g., "EAC1", "EAC5", "EAC6")
+            EAC configuration identifier (e.g., "EAC1", "EAC5", "TOYMODEL").
 
         Returns
         -------
         dict
-            Unified configuration dictionary in hwome-like format, or None if loading fails
+            Validated unified configuration dictionary.
         """
-        # For EAC4-6, try hwome first
-        if eac_keyword in ["EAC4", "EAC5", "EAC6"]:
-            config = Observatory._ingest_from_hwome(eac_name=eac_keyword.lower())
-            logger.info(f"Loaded {eac_keyword} configuration from hwome")
+        normalized_key = eac_keyword.strip().upper()
+
+        if normalized_key not in SUPPORTED_EACS:
+            raise ValueError(
+                f"Unsupported EAC keyword '{eac_keyword}'. "
+                f"Must be one of {sorted(list(SUPPORTED_EACS))}."
+            )
+
+        # Route EAC4-6 (Proprietary / High-Fidelity Engineering Models)
+        if normalized_key in EAC_PROPRIETARY:
+            eac_name_lower = normalized_key.lower()
+
+            # Step 1: Try local/environment YAML summary
+            config = Observatory._ingest_from_summary(eac_name=eac_name_lower)
+            if config is not None:
+                logger.info(
+                    f"Loaded {normalized_key} from YAML summary (EAC_SUMMARY_DIR)"
+                )
+                return config
+
+            # Step 2: Fall back to live hwome package
+            logger.info(
+                f"YAML summary for {normalized_key} unavailable; attempting hwome import"
+            )
+            try:
+                import hwome
+            except ModuleNotFoundError as e:
+                raise EACDataAccessError(
+                    f"{normalized_key} engineering data is proprietary and not included in this public build. "
+                    f"To enable {normalized_key}, set EAC_SUMMARY_DIR to a directory containing "
+                    f"'{eac_name_lower}_summary.yaml' or install the internal 'hwome' package. "
+                    f"EAC1-3 and ToyModel remain fully accessible."
+                ) from e
+
+            # Allow native hwome execution errors to propagate normally if hwome is installed
+            config = Observatory._ingest_from_hwome(eac_name=eac_name_lower)
             return config
-        # Use eacy (either for EAC1-3 or as fallback for EAC4-6)
-        else:
-            logger.info(f"Loading {eac_keyword} configuration from eacy")
-            config = Observatory._convert_eacy_to_unified_format(eac_keyword)
-            return config
+
+        # Route EAC1-3 (Public Baseline)
+        logger.info(f"Loading {normalized_key} baseline configuration from eacy")
+        config = Observatory._convert_eacy_to_unified_format(normalized_key)
+        return config
 
     @staticmethod
     def _convert_eacy_to_unified_format(eac_keyword):
@@ -456,6 +499,237 @@ class Observatory(ABC):  # abstract class
         return unified_config
 
     @staticmethod
+    def _ingest_from_summary(eac_name="eac5"):
+        """
+        Load configuration from a self-contained YAML summary file.
+
+        The summary file (e.g. ``eac5_summary.yaml``) is produced by hwome but
+        is fully self-contained, so this path reproduces the hwome numbers
+        WITHOUT requiring the (private, non-pip-installable) hwome module. It is
+        the default source for EAC4-6.
+
+        The ``EAC_SUMMARY_DIR`` environment variable must point to a directory that
+        contains ``<eac_name>_summary.yaml``.
+
+        Returns the same unified configuration format as
+        ``_ingest_from_hwome`` / ``_convert_eacy_to_unified_format``, so it is
+        validated by ``validate_engineering_config`` and consumed identically
+        downstream. In particular, per channel:
+
+            optics_throughput = telescope x channel x FULL-filter
+
+        exactly as ``_ingest_from_hwome`` builds it (there,
+        ``prod(tp.v[:-1])`` over all optical stages including the in-wheel
+        filter). The per-channel optics therefore carry EXACTLY ONE filter
+        factor, sourced solely from ``_select_channel_filter``. Today that is
+        the FULL filter; when per-filter selection is implemented, that helper
+        will return the user-selected filter INSTEAD of FULL, so the selected
+        filter replaces FULL -- the two are never multiplied together.
+
+        Behavior:
+
+        - If ``EAC_SUMMARY_DIR`` is unset, or the file does not exist, returns
+          ``None`` so the caller can fall back to hwome.
+        - If the file exists but is malformed / missing required structure,
+          RAISES (fail loud; do not mask corrupt engineering data).
+
+        Parameters
+        ----------
+        eac_name : str, optional
+            Lower-case EAC configuration name (e.g. "eac5"). Default "eac5".
+
+        Returns
+        -------
+        dict or None
+            Unified configuration dictionary, or None if the summary is
+            unavailable (so the caller falls back to hwome).
+        """
+        import yaml
+
+        summary_dir = os.environ.get("EAC_SUMMARY_DIR")
+        if not summary_dir:
+            logger.info("EAC_SUMMARY_DIR is not set; cannot load a YAML summary file.")
+            return None
+
+        path = Path(summary_dir, f"{eac_name}_summary.yaml")
+        if not path.exists():
+            logger.info(f"YAML summary file not found at {path}")
+            return None
+
+        with open(path, "r") as fh:
+            data = yaml.safe_load(fh)
+
+        # --- local helpers -------------------------------------------------
+
+        def _curve(block, name):
+            """Return (wavelength_um, value) sorted-unique arrays from a
+            ``{wavelength: {value, unit}, value}`` block."""
+            try:
+                # wavelengths provided in nanometers
+                wl = (np.asarray(block["wavelength"]["value"], dtype=float) * u.nm).to(
+                    WAVELENGTH
+                )
+                val = np.asarray(block["value"], dtype=float)
+            except (KeyError, TypeError) as e:
+                raise ValueError(
+                    f"[{eac_name}] malformed curve for '{name}' in summary: {e}"
+                )
+            if wl.shape != val.shape or wl.size == 0:
+                raise ValueError(
+                    f"[{eac_name}] curve '{name}' has mismatched/empty "
+                    f"wavelength ({wl.size}) and value ({val.size}) arrays."
+                )
+            order = np.argsort(wl)
+            wl, val = wl[order], val[order]
+            keep = np.concatenate(([True], np.diff(wl) > 0))
+            return wl[keep], val[keep]
+
+        def _scalar(x, name):
+            """Extract a finite, non-negative float from a bare number or a
+            ``{value, unit}`` dict."""
+            v = x["value"] if isinstance(x, dict) else x
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                raise ValueError(
+                    f"[{eac_name}] expected a scalar for '{name}', got {x!r}."
+                )
+            if not np.isfinite(v) or v < 0:
+                raise ValueError(
+                    f"[{eac_name}] scalar '{name}' = {v} must be finite and "
+                    f"non-negative."
+                )
+            return v
+
+        def _select_channel_filter(filters_dict, chan_name):
+            """Return the single filter block applied to this channel.
+
+            This is the ONLY source of the filter factor in optics_throughput,
+            and the isolated seam for future per-filter selection. Today it
+            returns the channel's FULL (broadband) filter.
+            """
+            full_keys = [k for k in filters_dict if "FULL" in k]
+            if not full_keys:
+                raise ValueError(
+                    f"[{eac_name}] channel '{chan_name}' has no FULL filter "
+                    f"among {list(filters_dict)}."
+                )
+            return filters_dict[full_keys[0]]
+
+        # --- physical (telescope-level) parameters -------------------------
+        try:
+            telescope = data["telescope"]
+            config = {
+                "diameter": float(telescope["circumscribing_diameter"]["value"]),  # m
+                "temperature": float(telescope["primary_temperature"]["value"]),  # K
+            }
+            tele_wl, tele_val = _curve(telescope["throughput"], "telescope")
+            channels = data["channels"]
+            detectors = data["detectors"]
+        except (KeyError, TypeError) as e:
+            raise ValueError(
+                f"[{eac_name}] summary file is missing required top-level "
+                f"structure: {e}"
+            )
+
+        # --- per-mode, per-channel ----------------------------------------
+        for obs_mode, suffix in (("IMAGER", "_DI"), ("IFS", "_IFS")):
+            mode_config = {}
+
+            for chan_name, chan in channels.items():
+                # Coronagraph (CI) channels only, matching this observing mode.
+                if chan.get("instrument") != "CI" or not chan_name.endswith(suffix):
+                    continue
+
+                chan_wl, chan_val = _curve(chan["throughput"], f"{chan_name} channel")
+
+                fblock = _select_channel_filter(chan["filters"], chan_name)
+                filter_wl, filter_val = _curve(fblock["throughput"], "filter")
+
+                mask_wl, mask_val = _curve(
+                    chan["masks"]["throughput"], f"{chan_name} mask"
+                )
+
+                center = (
+                    _scalar(fblock["center"], f"{chan_name} filter center")
+                    * u.Unit(fblock["center"]["unit"])
+                ).to(WAVELENGTH)
+                width = (
+                    _scalar(fblock["width"], f"{chan_name} filter width")
+                    * u.Unit(fblock["width"]["unit"])
+                ).to(WAVELENGTH)
+                band_min = (
+                    _scalar(chan["band_min"], f"{chan_name} band min ")
+                    * u.Unit(chan["band_min"]["unit"])
+                ).to(WAVELENGTH)
+                band_max = (
+                    _scalar(chan["band_max"], f"{chan_name} band max ")
+                    * u.Unit(chan["band_max"]["unit"])
+                ).to(WAVELENGTH)
+                lower_edge = np.maximum(center - width / 2, band_min)
+                higher_edge = np.minimum(center + width / 2, band_max)
+
+                detector = detectors[chan["detector"]]
+                qe_wl, qe_val = _curve(detector["qe"], f"{chan_name} qe")
+
+                # Restrict to the filter flat-top AND the common coverage of all
+                # curves, so interpolation never extrapolates.
+                lo = max(lower_edge, tele_wl.min(), chan_wl.min(), qe_wl.min())
+                hi = min(higher_edge, tele_wl.max(), chan_wl.max(), qe_wl.max())
+                if not (lo < hi):
+                    raise ValueError(
+                        f"[{eac_name}] channel '{chan_name}': empty wavelength "
+                        f"overlap between filter band and curve coverage."
+                    )
+
+                # Shared grid: union of native sample points strictly inside (lo, hi).
+                grid = np.unique(np.concatenate([tele_wl, chan_wl, qe_wl]))
+                grid = grid[(grid > lo) & (grid < hi)]
+                if grid.size == 0:
+                    raise ValueError(
+                        f"[{eac_name}] channel '{chan_name}': no sample points "
+                        f"inside the retained band ({lo:.4g}, {hi:.4g}) um."
+                    )
+
+                optics = (
+                    np.interp(grid, tele_wl, tele_val)
+                    * np.interp(grid, chan_wl, chan_val)
+                    * np.interp(grid, mask_wl, mask_val)
+                    * np.interp(grid, filter_wl, filter_val)
+                )
+
+                qe = np.interp(grid, qe_wl, qe_val)
+                dqe = np.full(grid.shape, _scalar(detector["dqe"], f"{chan_name} dqe"))
+
+                # Channel key: "CI_VIS_DI" -> "vis", "CI_Bridge_IFS" -> "bridge".
+                short_name = chan_name[len("CI_") : -len(suffix)].lower()
+
+                mode_config[short_name] = {
+                    "pixscale_mas": (
+                        _scalar(chan["plate_scale"], f"{chan_name} plate_scale")
+                        * ARCSEC
+                    )
+                    .to(MAS)
+                    .value,
+                    "dc": _scalar(
+                        detector["dark_current"], f"{chan_name} dark_current"
+                    ),
+                    "rn": _scalar(detector["read_noise"], f"{chan_name} read_noise"),
+                    "cic": _scalar(detector["cic"], f"{chan_name} cic"),
+                    "wavelength_range": (float(lo.value), float(hi.value)),
+                    "spectral": {
+                        "wavelength": grid,
+                        "optics_throughput": optics,
+                        "qe": qe,
+                        "dqe": dqe,
+                    },
+                }
+
+            config[obs_mode] = mode_config
+
+        return config
+
+    @staticmethod
     def _ingest_from_hwome(eac_name="eac5"):
         """
         Load configuration data from hwome for a given EAC configuration.
@@ -543,8 +817,8 @@ class Observatory(ABC):  # abstract class
         nav = (
             system.system.Mask
         )  # generic - we could iterate all the masks, but we only need one since they don't have real values (throughput 0.99)
-        mask_name = next(iter(nav.name.values())).value
-
+        mask_name = [s.value for s in nav.name.values() if eac_name.upper() in s.value]
+        mask_name = [mask_name[0], mask_name[-1]]
         hwo_configuration = {}
 
         # Physical parameters (telescope-level)
@@ -560,7 +834,7 @@ class Observatory(ABC):  # abstract class
         hwo_configuration["temperature"] = float(np.median(optical_path.temperature.v))
 
         # Load configuration for each observation type
-        for observation_type in ["IMAGER", "IFS"]:
+        for observation_type, suffix in (("IMAGER", "_DI"), ("IFS", "_IFS")):
             configuration_by_obs = {}
             obs_type = "di" if observation_type == "IMAGER" else "ifs"
 
@@ -595,7 +869,9 @@ class Observatory(ABC):  # abstract class
                     Mask=mask_name,
                 )
 
-                tp = optical_path.throughput(include_detector=True)
+                tp = optical_path.throughput(
+                    include_detector=True, include_contamination=True
+                )
 
                 # Separate optical throughput from detector QE
                 optical_throughput = np.prod(
@@ -628,7 +904,8 @@ class Observatory(ABC):  # abstract class
                 # Retrieve scalar parameters for this channel
                 nav_chan = system.resolve("CI." + chan_name)
 
-                configuration_by_obs[chan_name] = {
+                short_name = chan_name[len("CI_") : -len(suffix)].lower()
+                configuration_by_obs[short_name] = {
                     "pixscale_mas": float(
                         (
                             _scalar_from_hwome(
@@ -1076,11 +1353,20 @@ class Observatory(ABC):  # abstract class
 
         if "T_optical" in parameters.keys():
             logger.info("Calculating optics_throughput from input...")
-            self.optics_throughput = parameters["T_optical"] * DIMENSIONLESS
+            rebinned = utils.resample_to_wavelength_grid(
+                parameters["T_optical"] * DIMENSIONLESS,
+                from_wavelength=parameters["wavelength"],  # input wavelength
+                to_wavelength=mediator.get_observation_parameter("wavelength").value,
+                name="T_optical",
+                interpolation="1d",
+            )  # signal to noise # nlambda array
+
+            self.optics_throughput = rebinned * DIMENSIONLESS
         else:
-            logger.info("Calculating optics throughput from EAC YAML files...")
             eac_config = mediator.get_eac_configuration()
             if eac_config is not None:
+                logger.info("Calculating optics throughput from EAC YAML files...")
+
                 obs_mode = mediator.get_observation_parameter("observing_mode")
                 mode_config = eac_config[obs_mode]
                 active_channel = mediator.get_active_channel()
@@ -1116,8 +1402,18 @@ class Observatory(ABC):  # abstract class
                     np.asarray(rebinned["optics_throughput"]) * DIMENSIONLESS
                 )
             else:
-                raise ValueError(
-                    "Could not calculate optics throughput from the YAML files."
+                # No explicit T_optical and no EAC config: a ToyModel/default
+                # observatory. Use the single documented default throughput
+                logger.info(
+                    "No 'T_optical' and no EAC configuration (ToyModel/default): "
+                    f"using default optics throughput {DEFAULT_OPTICS_THROUGHPUT}."
+                )
+                self.optics_throughput = (
+                    DEFAULT_OPTICS_THROUGHPUT
+                    * DIMENSIONLESS
+                    * np.ones_like(
+                        mediator.get_observation_parameter("wavelength").value
+                    )
                 )
 
         if parameters["observing_mode"] == "IFS":
@@ -1176,7 +1472,8 @@ class Observatory(ABC):  # abstract class
 
     def calculate_total_throughput(self) -> None:
         """
-        Calculate the total system throughput.
+        Calculate the total system throughput, i.e. the dimensionless end-to-end
+        efficiency including detector QE and dQE.
 
         This method computes the combined optical and detector throughput by
         multiplying the optics throughput with the detector quantum efficiency (QE),

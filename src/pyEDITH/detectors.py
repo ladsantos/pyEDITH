@@ -165,7 +165,7 @@ class ToyModelDetector(Detector):
             0.5
             * lambda_d_to_arcsec(
                 1 * LAMBDA_D,
-                0.5e-6 * LENGTH,
+                0.5 * WAVELENGTH,
                 mediator.get_telescope_parameter("diameter").to(LENGTH),
             )
         ).to(MAS)
@@ -278,8 +278,6 @@ class EACDetector(Detector):
 
         Raises
         ------
-        KeyError
-            If the observing mode is not 'IMAGER' or 'IFS'
         AssertionError
             If the QE array contains NaN values after processing
         """
@@ -354,7 +352,7 @@ class EACDetector(Detector):
                 0.5
                 * lambda_d_to_arcsec(
                     1 * LAMBDA_D,
-                    0.5e-6 * LENGTH,
+                    0.5 * WAVELENGTH,
                     mediator.get_telescope_parameter("diameter").to(LENGTH),
                 )
             ).to(MAS)

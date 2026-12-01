@@ -37,6 +37,8 @@ from pyEDITH.units import (
 )
 from pyEDITH.filters import Filter
 from yippy import Coronagraph as yippycoro
+import logging
+from pyEDITH.observatory import DEFAULT_OPTICS_THROUGHPUT
 
 
 # Reset presets just in case a test changes them.
@@ -178,13 +180,22 @@ def _masked_scalar(value, masked=False, fill_value=1e20):
     return ma.masked_array(value, mask=masked, fill_value=fill_value)
 
 
-def _make_fake_hwome_system():
+def _make_fake_hwome_system(eac5_mask_names=("EAC5_mask_1", "EAC5_mask_2")):
+    """Build a mock hwome Analyzer system with configurable EAC5 mask names."""
     system = MagicMock()
     system.load_configuration = MagicMock(return_value=None)
 
-    mask_obj = MagicMock()
-    mask_obj.value = "baseline_mask"
-    system.system.Mask.name = {"only_mask": mask_obj}
+    # Include an unrelated mask alongside the EAC5 masks to verify filtering.
+    other_mask = MagicMock()
+    other_mask.value = "baseline_mask"
+    mask_entries = {"other": other_mask}
+
+    for idx, name in enumerate(eac5_mask_names, start=1):
+        m = MagicMock()
+        m.value = name
+        mask_entries[f"mask{idx}"] = m
+
+    system.system.Mask.name = mask_entries
 
     system.system.Telescope.circumscribing_diameter.q = 6.0 * u.m
 
@@ -227,10 +238,10 @@ def _make_fake_hwome_system():
 def _fake_search_configuration(channel_type, wavelength_range_nm, center_nm):
     if channel_type == "cg_di":
         return {
-            "vis": {
-                "vis_FULL": {
-                    "path": "CI.CI_VIS_IFS.CI_4F874",
-                    "center": 0.5 * u.um,
+            "CI_VIS_DI": {
+                "CI_FULL_VIS": {
+                    "path": "CI.CI_VIS_DI.CI_F456",
+                    "center": 0.45 * u.um,
                     "width": 0.1 * u.um,
                 }
             }
@@ -922,38 +933,9 @@ def test_convert_eacy_calls_load_detector_once_per_mode(monkeypatch):
     eacy_mod.load_instrument.assert_called_once_with("CI")
 
 
-def test_load_eac_configuration_dispatches_to_eacy_for_eac1(monkeypatch):
-    """EAC1 must route through eacy (the else branch), NOT hwome."""
-    eacy_mod = install_fake_eacy(monkeypatch)
-
-    config = Observatory._load_eac_configuration("EAC1")
-
-    assert config["diameter"] == pytest.approx(6.0)
-    eacy_mod.load_telescope.assert_called_once_with("EAC1")
-
-
-def test_load_eac_configuration_dispatches_to_eacy_for_eac3(monkeypatch):
-    """EAC2/EAC3 also route through eacy (they're not in the hwome list)."""
-    eacy_mod = install_fake_eacy(monkeypatch)
-
-    Observatory._load_eac_configuration("EAC3")
-
-    eacy_mod.load_telescope.assert_called_once_with("EAC3")
-
-
 # ============================================================================
 # Tests for Observatory._ingest_from_hwome
 # ============================================================================
-
-
-def test_load_eac_configuration_dispatches_to_hwome_for_eac5(monkeypatch):
-    fake_system = _make_fake_hwome_system()
-    install_fake_hwome(monkeypatch, fake_system, _fake_search_configuration)
-
-    config = Observatory._load_eac_configuration("EAC5")
-
-    assert config["diameter"] == pytest.approx(6.0)
-    fake_system.load_configuration.assert_called_once_with("eac5.yaml")
 
 
 def test_ingest_from_hwome_builds_unified_config(monkeypatch):
@@ -976,8 +958,8 @@ def test_ingest_from_hwome_builds_unified_config(monkeypatch):
     assert chan["pixscale_mas"] > 0
 
     lo, hi = chan["wavelength_range"]
-    assert lo == pytest.approx(0.45)
-    assert hi == pytest.approx(0.55)
+    assert lo == pytest.approx(0.4)
+    assert hi == pytest.approx(0.5)
 
     spectral = chan["spectral"]
     n = len(spectral["wavelength"])
@@ -987,12 +969,33 @@ def test_ingest_from_hwome_builds_unified_config(monkeypatch):
         == len(spectral["optics_throughput"])
         == len(spectral["dqe"])
     )
-    assert n == 3  # only wavelengths strictly inside (0.45, 0.55) survive the mask
+    assert n == 2  # only wavelengths strictly inside (0.4, 0.5) survive the mask
 
-    # sanity: threading of mask_name / chan_name into the API calls
-    fake_system.resolve.assert_called_once_with("CI.vis")
+    # sanity: threading of [first, last] EAC5 masks and chan_name into API calls
+    fake_system.resolve.assert_called_once_with("CI.CI_VIS_DI")
     fake_system.system.OpticalPath.select.assert_any_call(
-        Instrument="CI", Channel="CI_VIS_IFS", Filter="CI_4F874", Mask="baseline_mask"
+        Instrument="CI",
+        Channel="CI_VIS_DI",
+        Filter="CI_F456",
+        Mask=["EAC5_mask_1", "EAC5_mask_2"],
+    )
+
+
+def test_ingest_from_hwome_selects_first_and_last_eac5_masks(monkeypatch):
+    """When multiple EAC5 masks are present, only the first and last matching
+    masks are passed to OpticalPath.select (ignoring middle and non-EAC5 masks)."""
+    fake_system = _make_fake_hwome_system(
+        eac5_mask_names=("EAC5_first", "EAC5_middle", "EAC5_last")
+    )
+    install_fake_hwome(monkeypatch, fake_system, _fake_search_configuration)
+
+    Observatory._ingest_from_hwome(eac_name="eac5")
+
+    fake_system.system.OpticalPath.select.assert_any_call(
+        Instrument="CI",
+        Channel="CI_VIS_DI",
+        Filter="CI_F456",
+        Mask=["EAC5_first", "EAC5_last"],
     )
 
 
@@ -1006,8 +1009,6 @@ def test_ingest_from_hwome_masked_scalar_is_unmasked_to_float(monkeypatch):
     must survive as its plain numeric value.
     """
     fake_system = _make_fake_hwome_system()
-    # hwome hands us dc as a masked single-element array. We do not control this
-    # representation; float() must extract the underlying value regardless of mask.
     fake_system.resolve.return_value.Detector.dark_current.v = _masked_scalar(
         1.0e-05, masked=True
     )
@@ -1047,9 +1048,8 @@ def test_scalar_from_hwome_never_returns_fill_value(monkeypatch):
 
 def test_ingest_from_hwome_non_finite_scalar_raises(monkeypatch):
     """A finite-typed but NaN-valued hwome scalar trips _scalar_from_hwome's
-    finiteness guard (line 530->531), failing loudly rather than propagating NaN."""
+    finiteness guard, failing loudly rather than propagating NaN."""
     fake_system = _make_fake_hwome_system()
-    # A single-element (passes size guard) but NaN-valued (fails finiteness guard)
     fake_system.resolve.return_value.Detector.dark_current.v = _masked_scalar(
         np.nan, masked=False
     )
@@ -1549,20 +1549,56 @@ def test_calculate_optics_throughput_from_eac_config(
     assert called_spectral is spectral
 
 
-def test_calculate_optics_throughput_no_config_raises(
-    configured_mock_observatory, mock_observation_imager, mock_scene
+def test_calculate_optics_throughput_no_config_uses_default(
+    configured_mock_observatory, mock_observation_imager, mock_scene, caplog
 ):
-    """Test that ValueError is raised when no T_optical and no EAC config are available."""
+    """With no T_optical and no EAC config (ToyModel/default case), the optics
+    throughput falls back to DEFAULT_OPTICS_THROUGHPUT rather than raising.
+    This replaces the former "no config -> ValueError" contract. The unified
+    model represents optics throughput as a single combined curve; when neither
+    an explicit T_optical nor an EAC configuration supplies it, a documented
+    default stands in (the ToyModel/default path), broadcast across the
+    wavelength grid.
+    """
     configured_mock_observatory.configuration = None
     parameters = {"observing_mode": "IMAGER", "wavelength": 0.5}
     mediator = ObservatoryMediator(
         configured_mock_observatory, mock_observation_imager, mock_scene
     )
 
-    with pytest.raises(
-        ValueError, match="Could not calculate optics throughput from the YAML files"
-    ):
+    with caplog.at_level(logging.INFO, logger="pyEDITH"):
         configured_mock_observatory.calculate_optics_throughput(parameters, mediator)
+
+    tp = configured_mock_observatory.optics_throughput
+
+    # 1. It no longer raises; a throughput is produced.
+    assert tp is not None
+
+    # 2. It is the documented default, broadcast across the observation's
+    #    wavelength grid (length matches, every element equals the default).
+    obs_wavelength = mediator.get_observation_parameter("wavelength").value
+    assert len(tp) == len(
+        np.atleast_1d(obs_wavelength)
+    ), "Default throughput must be broadcast to the full wavelength grid."
+    np.testing.assert_allclose(
+        tp.to(DIMENSIONLESS).value,
+        DEFAULT_OPTICS_THROUGHPUT,
+        rtol=1e-12,
+        err_msg="Fallback throughput must equal DEFAULT_OPTICS_THROUGHPUT.",
+    )
+
+    # 3. The user was told the default kicked in
+    default_msgs = [
+        r
+        for r in caplog.records
+        if r.name == "pyEDITH"
+        and r.levelno == logging.INFO
+        and "default optics throughput" in r.message.lower()
+    ]
+    assert len(default_msgs) == 1, (
+        f"Expected exactly one INFO message about the defaulted throughput, "
+        f"got {len(default_msgs)}: {[r.message for r in default_msgs]}"
+    )
 
 
 # ============================================================================
@@ -1793,3 +1829,624 @@ def test_observatory_mediator_get_scene_parameter(
     result = mediator.get_scene_parameter("vmag")
 
     assert result == mock_scene.vmag
+
+
+# ============================================================================
+# Tests for Observatory.load_eac_configuration
+# ============================================================================
+from pyEDITH.observatory import EACDataAccessError
+
+
+def test_load_eac_configuration_invalid_keyword_raises_value_error():
+    """Unsupported or malformed EAC keywords must fail fast with a ValueError."""
+    invalid_keywords = ["EAC7", "FOO", "eac_99", "", "  "]
+    for kw in invalid_keywords:
+        with pytest.raises(ValueError, match="Unsupported EAC keyword"):
+            Observatory._load_eac_configuration(kw)
+
+
+def test_load_eac_configuration_normalizes_case_and_whitespace(monkeypatch):
+    """Keywords with leading/trailing whitespace or lower case must resolve correctly."""
+    sentinel = {"from": "eacy"}
+    mock_convert = MagicMock(return_value=sentinel)
+    monkeypatch.setattr(Observatory, "_convert_eacy_to_unified_format", mock_convert)
+
+    # Test lowercase and untrimmed inputs
+    result = Observatory._load_eac_configuration("  eac1 \t")
+
+    assert result == sentinel
+    mock_convert.assert_called_once_with("EAC1")
+
+
+def test_load_eac_configuration_dispatches_to_eacy_for_eac1_3(monkeypatch):
+    """EAC1-3 route through eacy conversion without touching hwome."""
+    sentinel = {"diameter": 6.0}
+    mock_convert = MagicMock(return_value=sentinel)
+    monkeypatch.setattr(Observatory, "_convert_eacy_to_unified_format", mock_convert)
+
+    for kw in ["EAC1", "EAC2", "EAC3"]:
+        config = Observatory._load_eac_configuration(kw)
+        assert config["diameter"] == pytest.approx(6.0)
+
+    assert mock_convert.call_count == 3
+
+
+def test_load_eac_configuration_prefers_summary(monkeypatch):
+    """EAC5 summary hit skips hwome import and ingestion entirely."""
+    sentinel = {"from": "summary"}
+    monkeypatch.setattr(
+        Observatory,
+        "_ingest_from_summary",
+        staticmethod(lambda eac_name: sentinel if eac_name == "eac5" else None),
+    )
+
+    def _boom(*args, **kwargs):
+        raise AssertionError(
+            "hwome ingestion path must not be executed when summary exists"
+        )
+
+    monkeypatch.setattr(Observatory, "_ingest_from_hwome", staticmethod(_boom))
+
+    # Ensures that even if hwome is missing from environment, summary path succeeds
+    monkeypatch.setitem(sys.modules, "hwome", None)
+
+    assert Observatory._load_eac_configuration("EAC5") is sentinel
+
+
+def test_load_eac_configuration_falls_back_to_hwome(monkeypatch):
+    """EAC5 falls back to live hwome when summary is unavailable (None)."""
+    # 1. Summary returns None
+    monkeypatch.setattr(
+        Observatory, "_ingest_from_summary", staticmethod(lambda eac_name: None)
+    )
+
+    # 2. Mock hwome package import
+    fake_hwome = MagicMock()
+    monkeypatch.setitem(sys.modules, "hwome", fake_hwome)
+
+    # 3. Ingest from hwome returns expected dict
+    sentinel = {"from": "hwome"}
+    monkeypatch.setattr(
+        Observatory,
+        "_ingest_from_hwome",
+        staticmethod(lambda eac_name: sentinel if eac_name == "eac5" else None),
+    )
+
+    assert Observatory._load_eac_configuration("EAC5") is sentinel
+
+
+def test_load_eac_configuration_raises_eac_data_access_error_when_hwome_missing(
+    monkeypatch,
+):
+    """EAC4-6 without summary or hwome package raises EACDataAccessError."""
+    monkeypatch.setattr(
+        Observatory, "_ingest_from_summary", staticmethod(lambda eac_name: None)
+    )
+
+    # Force hwome import to raise ModuleNotFoundError
+    monkeypatch.delitem(sys.modules, "hwome", raising=False)
+
+    # Block import machinery from finding real hwome if installed locally
+    def raise_module_not_found(name, *args, **kwargs):
+        if name == "hwome":
+            raise ModuleNotFoundError("No module named 'hwome'")
+        return __import__(name, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.__import__", raise_module_not_found)
+
+    with pytest.raises(EACDataAccessError, match="not included in this public build"):
+        Observatory._load_eac_configuration("EAC5")
+
+
+def test_load_eac_configuration_propagates_internal_hwome_runtime_errors(monkeypatch):
+    """Execution errors inside _ingest_from_hwome must propagate natively, not as access errors."""
+    monkeypatch.setattr(
+        Observatory, "_ingest_from_summary", staticmethod(lambda eac_name: None)
+    )
+    monkeypatch.setitem(sys.modules, "hwome", MagicMock())
+
+    def _internal_failure(eac_name):
+        raise KeyError("Missing required file in hwome model")
+
+    monkeypatch.setattr(
+        Observatory, "_ingest_from_hwome", staticmethod(_internal_failure)
+    )
+
+    with pytest.raises(KeyError, match="Missing required file"):
+        Observatory._load_eac_configuration("EAC5")
+
+
+# ============================================================================
+# Tests for Observatory._ingest_from_summary (YAML summary path)
+# ============================================================================
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+
+# ---------------------------------------------------------------------------
+# Fixture builders
+# ---------------------------------------------------------------------------
+def _curve_block(wl_nm, val):
+    """Build a {wavelength:{value,unit}, value} block (wavelengths in nm)."""
+    return {
+        "wavelength": {"value": list(map(float, wl_nm)), "unit": "nm"},
+        "value": list(map(float, val)),
+    }
+
+
+def _ci_channel(
+    instr,
+    plate,
+    cwl,
+    cval,
+    full_key,
+    center,
+    width,
+    detector_key,
+    *,
+    full_throughput=0.91,
+    mask_throughput=0.95,
+    band_min=100.0,
+    band_max=2500.0,
+    extra_filters=None,
+):
+    """A CI channel block faithful to the real summary layout.
+    NOTE: All numbers are made up, since we are just testing maths."""
+    filters = {
+        full_key: {
+            "center": {"value": center, "unit": "nm"},
+            "width": {"value": width, "unit": "nm"},
+            "edge_width": {"value": 14.0, "unit": "nm"},
+            "floor_trans": 2e-10,
+            "throughput": _curve_block(cwl, np.full_like(cwl, full_throughput)),
+        },
+        # A narrow science tophat that must NOT be chosen by _select_channel_filter.
+        "CI_F676": {
+            "center": {"value": 676.0, "unit": "nm"},
+            "width": {"value": 30.0, "unit": "nm"},
+            "edge_width": {"value": 16.0, "unit": "nm"},
+            "floor_trans": 2e-10,
+            "throughput": _curve_block(cwl, np.full_like(cwl, 0.82)),
+        },
+    }
+    if extra_filters:
+        filters.update(extra_filters)
+    return {
+        "instrument": instr,
+        "plate_scale": {"value": plate, "unit": "arcsec / pix"},
+        "band_min": {"value": band_min, "unit": "nm"},
+        "band_max": {"value": band_max, "unit": "nm"},
+        "throughput": _curve_block(cwl, np.full_like(cwl, cval)),
+        "masks": {
+            "throughput": _curve_block(cwl, np.full_like(cwl, mask_throughput)),
+        },
+        "filters": filters,
+        "detector": detector_key,
+    }
+
+
+def _summary_dict(eac_name="eac5"):
+    """A structurally faithful, minimal summary dict matching the REAL file:
+    channels, per-channel FULL keys, spaced detector keys, Bridge not NIR_IFS."""
+    # Curves deliberately start at 90 nm as in the real file.
+    tele_wl = np.linspace(90.0, 3000.0, 300)
+    vis_wl = np.linspace(90.0, 2500.0, 120)
+    nir_wl = np.linspace(90.0, 2500.0, 120)
+    brg_wl = np.linspace(90.0, 2500.0, 120)
+    qe_wl = np.linspace(90.0, 2500.0, 200)
+
+    DET_VIS = "DET_A"
+    DET_NIR = "DET_B"
+
+    return {
+        "configuration": eac_name,
+        "telescope": {
+            "circumscribing_diameter": {"value": 8, "unit": "m"},
+            "primary_temperature": {"value": 293.0, "unit": "K"},
+            "focal_length": {"value": 150, "unit": "m"},
+            "throughput": _curve_block(tele_wl, np.full_like(tele_wl, 0.88)),
+        },
+        "channels": {
+            "CI_VIS_DI": _ci_channel(
+                "CI",
+                0.003546,
+                vis_wl,
+                0.35,
+                "CI_FULL_VIS",
+                600.0,
+                440.0,
+                DET_VIS,
+                full_throughput=0.91,
+                mask_throughput=0.95,
+            ),
+            "CI_NIR_DI": _ci_channel(
+                "CI",
+                0.00545,
+                nir_wl,
+                0.234,
+                "CI_FULL_NIR",
+                1350.0,
+                550.0,
+                DET_NIR,
+                full_throughput=0.905,
+                mask_throughput=0.95,
+            ),
+            "CI_Bridge_DI": _ci_channel(
+                "CI",
+                0.00534,
+                brg_wl,
+                0.256,
+                "CI_FULL_BRIDGE",
+                1000.0,
+                300.0,
+                DET_NIR,
+                full_throughput=0.88,
+                mask_throughput=0.95,
+            ),
+            "CI_VIS_IFS": _ci_channel(
+                "CI",
+                0.0003566,
+                vis_wl,
+                0.389,
+                "CI_FULL_VIS",
+                600.0,
+                440.0,
+                DET_VIS,
+                full_throughput=0.91,
+                mask_throughput=0.95,
+            ),
+            "CI_Bridge_IFS": _ci_channel(
+                "CI",
+                0.0014523,
+                brg_wl,
+                0.2456,
+                "CI_FULL_BRIDGE",
+                1000.0,
+                300.0,
+                DET_NIR,
+                full_throughput=0.88,
+                mask_throughput=0.95,
+            ),
+            # Non-CI channel: must be ignored by the reader.
+            "HRI_A_VIS": _ci_channel(
+                "HRI_A",
+                0.00532425,
+                vis_wl,
+                0.33235,
+                "HRI_FULL_VIS",
+                600.0,
+                440.0,
+                DET_VIS,
+                full_throughput=0.91,
+                mask_throughput=0.95,
+            ),
+        },
+        "detectors": {
+            DET_VIS: {
+                "read_noise": {"value": 0.0, "unit": "ct / pix"},
+                "dark_current": {"value": 4.5e-5, "unit": "ct / (pix s)"},
+                "pixel_pitch": {"value": 5.5e-6, "unit": "m"},
+                "qe": _curve_block(qe_wl, np.full_like(qe_wl, 0.93)),
+                "cic": 0.0,  # bare scalar form
+                "dqe": 0.75,
+            },
+            DET_NIR: {
+                "read_noise": {"value": 0.3, "unit": "ct / pix"},
+                "dark_current": {"value": 0.00235, "unit": "ct / (pix s)"},
+                "pixel_pitch": {"value": 3e-5, "unit": "m"},
+                "qe": _curve_block(qe_wl, np.full_like(qe_wl, 0.92)),
+                "cic": {"value": 0.0014, "unit": "ct / pix"},  # {value, unit} form
+                "dqe": 0.75,
+            },
+        },
+    }
+
+
+def _write_summary(dirpath, eac_name="eac5", mutate=None):
+    """Serialise the faithful summary dict to <eac>_summary.yaml.
+
+    ``mutate`` is an optional callable(dict)->dict applied before writing,
+    used by the negative-path tests to inject specific corruptions.
+    """
+    import yaml
+
+    data = _summary_dict(eac_name)
+    if mutate is not None:
+        data = mutate(data) or data
+    path = Path(dirpath, f"{eac_name}_summary.yaml")
+    with open(path, "w") as fh:
+        yaml.safe_dump(data, fh)
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Happy-path: faithful fixture
+# ---------------------------------------------------------------------------
+def test_ingest_from_summary_builds_valid_unified_config(tmp_path, monkeypatch):
+    _write_summary(tmp_path)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    cfg = Observatory._ingest_from_summary("eac5")
+    Observatory.validate_engineering_config(cfg, "EAC5")
+
+    assert cfg["diameter"] == pytest.approx(8)
+    assert cfg["temperature"] == pytest.approx(293.0)
+
+    assert set(cfg["IMAGER"]) == {"vis", "nir", "bridge"}
+    assert set(cfg["IFS"]) == {"vis", "bridge"}
+
+    vis = cfg["IMAGER"]["vis"]
+    # FULL_VIS flat-top is 600 +/- 220 nm -> 0.38..0.82 um (within band_min/max).
+    assert vis["wavelength_range"] == pytest.approx((0.38, 0.82))
+    assert vis["pixscale_mas"] == pytest.approx(0.003546 * 1e3)
+
+    assert vis["cic"] == pytest.approx(0.0)
+    assert cfg["IMAGER"]["nir"]["cic"] == pytest.approx(0.0014)
+    assert cfg["IMAGER"]["bridge"]["cic"] == pytest.approx(0.0014)
+
+    spec = vis["spectral"]
+    n = len(spec["wavelength"])
+    assert n == len(spec["qe"]) == len(spec["optics_throughput"]) == len(spec["dqe"])
+    assert np.all(np.diff(spec["wavelength"]) > 0)
+    # optics = telescope(0.88) x channel(0.35) x mask(0.95) x FULL(0.91).
+    assert np.allclose(spec["optics_throughput"], 0.88 * 0.35 * 0.95 * 0.91)
+    assert np.allclose(spec["qe"], 0.93)
+    assert np.allclose(spec["dqe"], 0.75)
+
+
+def test_ingest_from_summary_bridge_channel_naming(tmp_path, monkeypatch):
+    _write_summary(tmp_path)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    cfg = Observatory._ingest_from_summary("eac5")
+    assert "bridge" in cfg["IFS"]
+    assert "bridge" in cfg["IMAGER"]
+    assert cfg["IFS"]["bridge"]["wavelength_range"] == pytest.approx((0.85, 1.15))
+
+
+def test_ingest_from_summary_clamps_to_band_min_and_band_max(tmp_path, monkeypatch):
+    def mutate(data):
+        # FULL_VIS spans 380..820 nm; clamp it tighter with band_min/band_max.
+        vis = data["channels"]["CI_VIS_DI"]
+        vis["band_min"] = {"value": 450.0, "unit": "nm"}
+        vis["band_max"] = {"value": 750.0, "unit": "nm"}
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    cfg = Observatory._ingest_from_summary("eac5")
+    vis = cfg["IMAGER"]["vis"]
+    assert vis["wavelength_range"] == pytest.approx((0.45, 0.75))
+    wl = vis["spectral"]["wavelength"]
+    assert wl.min().value > 0.45
+    assert wl.max().value < 0.75
+
+
+def test_ingest_from_summary_scalar_accepts_bare_and_dict_forms(tmp_path, monkeypatch):
+    def mutate(data):
+        # Force the UNtested _scalar input shape (flip dict<->bare).
+        det = data["detectors"]["DET_A"]
+        det["dark_current"] = {"value": 3e-5, "unit": "ct / (pix s)"}  # dict form
+        det["read_noise"] = {"value": 0.0, "unit": "ct / pix"}  # dict form
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    cfg = Observatory._ingest_from_summary("eac5")
+    assert cfg["IMAGER"]["vis"]["dc"] == pytest.approx(3e-5)
+
+
+def test_ingest_from_summary_filter_throughput_as_curve(tmp_path, monkeypatch):
+    # Filter transmission linearly ramps 0.5 -> 1.0 across the VIS band.
+    fwl = [350.0, 600.0, 850.0]  # nm, spans FULL_VIS flat-top (380..820)
+    fval = [0.5, 0.75, 1.0]
+
+    def mutate(data):
+        full = data["channels"]["CI_VIS_DI"]["filters"]["CI_FULL_VIS"]
+        full["throughput"] = _curve_block(fwl, fval)
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    cfg = Observatory._ingest_from_summary("eac5")
+    spec = cfg["IMAGER"]["vis"]["spectral"]
+    grid_um = np.asarray(spec["wavelength"])
+    # Reconstruct expected filter curve on the grid (interp in um).
+    exp_filter = np.interp(grid_um, np.asarray(fwl) * 1e-3, fval)
+    # optics = telescope(0.88) x channel(0.35) x mask(0.95) x filter-curve.
+    assert np.allclose(spec["optics_throughput"], 0.88 * 0.35 * 0.95 * exp_filter)
+    # Must vary across the band -> proves the curve branch actually ran.
+    assert spec["optics_throughput"].min() < spec["optics_throughput"].max()
+
+
+def test_ingest_from_summary_mask_throughput_as_curve(tmp_path, monkeypatch):
+    # Mask transmission ramps 0.6 -> 0.9 across the VIS band.
+    mwl = [350.0, 600.0, 850.0]
+    mval = [0.6, 0.75, 0.9]
+
+    def mutate(data):
+        data["channels"]["CI_VIS_DI"]["masks"]["throughput"] = _curve_block(mwl, mval)
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    cfg = Observatory._ingest_from_summary("eac5")
+    spec = cfg["IMAGER"]["vis"]["spectral"]
+    grid_um = np.asarray(spec["wavelength"])
+    exp_mask = np.interp(grid_um, np.asarray(mwl) * 1e-3, mval)
+    # optics = telescope(0.88) x channel(0.35) x mask-curve x FULL(0.91).
+    assert np.allclose(spec["optics_throughput"], 0.88 * 0.35 * exp_mask * 0.91)
+    assert spec["optics_throughput"].min() < spec["optics_throughput"].max()
+
+
+# ---------------------------------------------------------------------------
+# Negative-path: validation & error handling
+# ---------------------------------------------------------------------------
+def test_ingest_from_summary_raises_on_empty_band_overlap(tmp_path, monkeypatch):
+    def mutate(data):
+        full = data["channels"]["CI_VIS_DI"]["filters"]["CI_FULL_VIS"]
+        full["center"] = {"value": 9000.0, "unit": "nm"}  # far beyond 2500 nm curves
+        full["width"] = {"value": 100.0, "unit": "nm"}
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="empty wavelength overlap"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_empty_grid(tmp_path, monkeypatch):
+    import yaml
+
+    # Build a channel whose curves are coarse and whose FULL band is a sliver
+    # positioned strictly between two adjacent sample points.
+    data = _summary_dict()
+    coarse = _curve_block([90.0, 650.0, 660.0, 2500.0], [0.35, 0.35, 0.35, 0.35])
+    data["channels"]["CI_VIS_DI"]["throughput"] = coarse
+    data["telescope"]["throughput"] = _curve_block(
+        [90.0, 650.0, 660.0, 2500.0], [0.88, 0.88, 0.88, 0.88]
+    )
+    data["detectors"]["DET_A"]["qe"] = _curve_block(
+        [90.0, 650.0, 660.0, 2500.0], [0.9, 0.9, 0.9, 0.9]
+    )
+    full = data["channels"]["CI_VIS_DI"]["filters"]["CI_FULL_VIS"]
+    full["center"] = {"value": 655.0, "unit": "nm"}  # band 654..656, between samples
+    full["width"] = {"value": 2.0, "unit": "nm"}
+
+    path = Path(tmp_path, "eac5_summary.yaml")
+    with open(path, "w") as fh:
+        yaml.safe_dump(data, fh)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+
+    with pytest.raises(ValueError, match="no sample points"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_when_no_full_filter(tmp_path, monkeypatch):
+    def mutate(data):
+        # Strip the FULL filter from the VIS channel.
+        data["channels"]["CI_VIS_DI"]["filters"].pop("CI_FULL_VIS")
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="no FULL filter"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_mismatched_curve_lengths(tmp_path, monkeypatch):
+    def mutate(data):
+        data["telescope"]["throughput"] = {
+            "wavelength": {"value": [300.0, 400.0, 500.0], "unit": "nm"},
+            "value": [0.88, 0.88],  # one short
+        }
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="mismatched/empty"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_malformed_curve_block(tmp_path, monkeypatch):
+    def mutate(data):
+        data["telescope"]["throughput"] = {"value": [0.88, 0.88]}  # no 'wavelength'
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="malformed curve"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_malformed_mask_curve(tmp_path, monkeypatch):
+    def mutate(data):
+        data["channels"]["CI_VIS_DI"]["masks"]["throughput"] = {"value": [0.95]}
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="malformed curve"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_negative_scalar(tmp_path, monkeypatch):
+    def mutate(data):
+        data["detectors"]["DET_A"]["read_noise"] = {
+            "value": -1.0,
+            "unit": "ct / pix",
+        }
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="must be finite and"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_raises_on_non_numeric_scalar(tmp_path, monkeypatch):
+    def mutate(data):
+        data["channels"]["CI_VIS_DI"]["plate_scale"] = {
+            "value": "not-a-number",
+            "unit": "arcsec / pix",
+        }
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="expected a scalar"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_ingest_from_summary_returns_none_when_dir_unset(monkeypatch):
+    monkeypatch.delenv("EAC_SUMMARY_DIR", raising=False)
+    assert Observatory._ingest_from_summary("eac5") is None
+
+
+def test_ingest_from_summary_returns_none_when_file_missing(tmp_path, monkeypatch):
+    empty = tmp_path / "definitely_empty"
+    empty.mkdir()
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(empty))
+    assert not (empty / "eac5_summary.yaml").exists()
+    assert Observatory._ingest_from_summary("eac5") is None
+
+
+def test_ingest_from_summary_raises_on_missing_top_level_structure(
+    tmp_path, monkeypatch
+):
+    def mutate(data):
+        del data["telescope"]["circumscribing_diameter"]  # KeyError inside the try
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="missing required top-level structure"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_scalar_raises_valueerror_on_non_numeric_string(tmp_path, monkeypatch):
+    def mutate(data):
+        data["detectors"]["DET_A"]["dqe"] = "not-a-number"
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="expected a scalar"):
+        Observatory._ingest_from_summary("eac5")
+
+
+def test_scalar_raises_typeerror_on_wrong_type(tmp_path, monkeypatch):
+    def mutate(data):
+        data["detectors"]["DET_A"]["dqe"] = [1, 2, 3]  # float([...]) -> TypeError
+        return data
+
+    _write_summary(tmp_path, mutate=mutate)
+    monkeypatch.setenv("EAC_SUMMARY_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="expected a scalar"):
+        Observatory._ingest_from_summary("eac5")
